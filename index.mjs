@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { complete, readAccount, YilaError } from './safari.mjs'
+import { complete, readAccount, readCredits, YilaError } from './safari.mjs'
 
 const PROVIDER = 'yila'
 const BASE = 'https://magpie-yila-safari.invalid/v1'
@@ -71,7 +71,7 @@ function reply(payload, text) {
   })
 }
 
-function createPlugin({ accountProbe = readAccount, generate = complete } = {}) {
+function createPlugin({ accountProbe = readAccount, creditProbe = readCredits, generate = complete } = {}) {
   let busy = false
   return {
     config: async (config) => {
@@ -104,6 +104,25 @@ function createPlugin({ accountProbe = readAccount, generate = complete } = {}) 
           }
         },
       }],
+      async usage(getAuth, _provider, { signal } = {}) {
+        const { metadata } = await getAuth() ?? {}
+        if (!metadata?.fingerprint) return { error: '请先在 Magpie 连接已登录的 Safari。' }
+        try {
+          const { available, held, balance } = await creditProbe(metadata.fingerprint, signal)
+          const window = { name: 'Yila 积分', unit: '积分', balance: available }
+          if (Number.isSafeInteger(held) && held > 0 && balance === available + held) {
+            const format = new Intl.NumberFormat('zh-CN')
+            window.display = `可用 ${format.format(available)} · 预留 ${format.format(held)} · 总计 ${format.format(balance)} 积分`
+          }
+          return { signIn: 'kept', windows: [window] }
+        } catch (error) {
+          signal?.throwIfAborted()
+          return {
+            error: error instanceof YilaError ? error.message : '无法读取 Yila 积分。',
+            signIn: error instanceof YilaError && error.status === 401 ? 'expired' : 'kept',
+          }
+        }
+      },
       async loader(getAuth) {
         return {
           baseURL: BASE,

@@ -17,6 +17,10 @@ magpie provider test yila lite
 
 测试通过时，最后一条命令显示 `✓ chat … · lite`。也可以在 Magpie 的模型列表中选择已开启的 Yila 档位。打开 Safari 的 Yila 工作台，并保持账号登录。更换账号或升级套餐后，重新连接并刷新模型列表。
 
+## 查看积分
+
+在 Magpie 原生额度面板里打开 Yila 账号卡片，或运行 `magpie quota refresh yila`。余额是当前可用积分。Yila 有预留积分时，额度接口还提供预留和总额明细。刷新积分时请保留一个已登录的 Safari 工作台标签页。
+
 ## 请求如何运行
 
 - 每次调用会通过 Safari 打开一条独立的 Yila 工作台任务，任务保存在该账号的历史记录中。Yila 按实际用量扣积分，具体见 [Yila 定价](https://yila.ai/zh/pricing)。

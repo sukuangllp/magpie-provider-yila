@@ -48,6 +48,7 @@ async function safari(action, marker, source, signal) {
   const script = `
     function run() {
       const app = Application("Safari");
+      if (!app.running()) return "";
       const action = ${JSON.stringify(action)};
       const marker = ${JSON.stringify(marker)};
       const source = ${JSON.stringify(source)};
@@ -84,20 +85,28 @@ function fingerprint(accountId) {
   return createHash('sha256').update(accountId).digest('hex')
 }
 
-export async function readAccount(marker = '', signal) {
+async function readBrowserData(marker, includeCredits, signal) {
   const probe = randomUUID()
-  const started = await evaluate(marker, (id) => {
+  const started = await evaluate(marker, ({ id, includeCredits }) => {
     const probes = window.__magpieYilaAccountProbes ??= Object.create(null)
     probes[id] = { pending: true }
-    fetch('/api/research/model-tier', {
-      credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(8_000),
-    }).then(async (response) => {
-      if (!response.ok) return { status: response.status }
-      return { status: response.status, body: await response.json() }
-    }).then((result) => { probes[id] = result }, () => { probes[id] = { status: 502 } })
+    const read = async (path) => {
+      try {
+        const response = await fetch(path, {
+          credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(8_000),
+        })
+        return { status: response.status, body: response.ok ? await response.json() : null }
+      } catch {
+        return { status: 502 }
+      }
+    }
+    Promise.all([
+      read('/api/research/model-tier'),
+      includeCredits ? read('/api/credits?view=standing') : null,
+    ]).then(([account, credits]) => { probes[id] = { account, credits } })
     return true
-  }, probe, signal)
-  if (!started) throw new YilaError(401, '请在 Safari 中打开 Yila 工作台并登录。')
+  }, { id: probe, includeCredits }, signal)
+  if (!started) throw new YilaError(503, '请在 Safari 中打开 Yila 工作台。')
   const deadline = Date.now() + 10_000
   while (Date.now() < deadline) {
     const result = await evaluate(marker, (id) => {
@@ -107,22 +116,42 @@ export async function readAccount(marker = '', signal) {
       return result ?? null
     }, probe, signal)
     if (result && !result.pending) {
-      const { status, body } = result
+      const { status, body } = result.account
       if (status === 401 || (body?.code === 0 && !body.data?.accountId)) {
         throw new YilaError(401, 'Yila 网页登录已失效，请在 Safari 重新登录。')
       }
       if (status !== 200 || body?.code !== 0 || typeof body.data?.accountId !== 'string') {
         throw new YilaError(502, 'Yila 暂时无法读取账号的模型权限。')
       }
-      const account = body.data
-      const tiers = ['lite']
-      if (account.enabled && account.entitled && account.proEnabled) tiers.push('pro')
-      if (account.enabled && account.expertEntitled && account.expertEnabled && account.expertSupported) tiers.push('expert')
-      return { fingerprint: fingerprint(account.accountId), tiers }
+      return { account: body.data, credits: result.credits }
     }
     await sleep(300, undefined, { signal })
   }
-  throw new YilaError(504, '读取 Yila 账号权限超时。')
+  throw new YilaError(504, '读取 Safari 中的 Yila 账号超时。')
+}
+
+export async function readAccount(marker = '', signal) {
+  const { account } = await readBrowserData(marker, false, signal)
+  const tiers = ['lite']
+  if (account.enabled && account.entitled && account.proEnabled) tiers.push('pro')
+  if (account.enabled && account.expertEntitled && account.expertEnabled && account.expertSupported) tiers.push('expert')
+  return { fingerprint: fingerprint(account.accountId), tiers }
+}
+
+export async function readCredits(expectedFingerprint, signal) {
+  const { account, credits } = await readBrowserData('', true, signal)
+  if (fingerprint(account.accountId) !== expectedFingerprint) {
+    throw new YilaError(401, 'Safari 中的 Yila 账号已更换，请重新连接 Magpie provider。')
+  }
+  if (credits?.status === 401) throw new YilaError(401, 'Yila 网页登录已失效，请在 Safari 重新登录。')
+  if (credits?.status !== 200 || credits.body?.code !== 0) {
+    throw new YilaError(502, 'Yila 暂时无法读取积分余额。')
+  }
+  const { available, held, balance } = credits.body.data ?? {}
+  if (!Number.isSafeInteger(available) || available < 0) {
+    throw new YilaError(502, 'Yila 没有返回有效的可用积分。')
+  }
+  return { available, held, balance }
 }
 
 async function waitForPage(marker, callback, argument, ms, signal) {
