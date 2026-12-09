@@ -101,9 +101,12 @@ async function readBrowserData(marker, includeCredits, signal) {
     }
     const readCredits = async () => {
       const readGrantPage = (page) => read('/api/user/credits?page=' + page + '&pageSize=20&transactionType=grant')
-      const [credits, firstPage] = await Promise.all([read('/api/credits'), readGrantPage(1)])
+      const [credits, firstPage, session] = await Promise.all([
+        read('/api/credits'), readGrantPage(1), read('/api/auth/get-session'),
+      ])
       const data = credits.body?.data
       if (credits.status !== 200 || credits.body?.code !== 0 || !data) return credits
+      const email = session.body?.user?.email
 
       // Return only the fields used for the quota card, never the raw ledger.
       const { available, held, balance } = data
@@ -124,7 +127,7 @@ async function readBrowserData(marker, includeCredits, signal) {
             .map(({ kind, credits, createdAt }) => ({ kind, credits, createdAt }))
         }
       }
-      return { status: 200, body: { code: 0, data: { available, held, balance, grants, ledger } } }
+      return { status: 200, body: { code: 0, data: { available, held, balance, grants, ledger, email } } }
     }
     Promise.all([
       read('/api/research/model-tier'),
@@ -203,7 +206,9 @@ export async function readCredits(expectedFingerprint, signal) {
   if (credits?.status !== 200 || credits.body?.code !== 0) {
     throw new YilaError(502, 'Yila 暂时无法读取积分余额。')
   }
-  return summarizeCredits(credits.body.data)
+  const data = credits.body.data
+  const email = typeof data?.email === 'string' ? data.email.trim().toLowerCase() : ''
+  return { ...summarizeCredits(data), ...(email ? { emailHash: fingerprint(email) } : {}) }
 }
 
 async function waitForPage(marker, callback, argument, ms, signal) {

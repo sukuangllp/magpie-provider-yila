@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { complete, readAccount, readCredits, YilaError } from './safari.mjs'
+import { quotaCache } from './quota-cache.mjs'
+import { readMcpCredits } from './mcp.mjs'
 
 const PROVIDER = 'yila'
 const BASE = 'https://magpie-yila-safari.invalid/v1'
@@ -71,8 +73,44 @@ function reply(payload, text) {
   })
 }
 
-function createPlugin({ accountProbe = readAccount, creditProbe = readCredits, generate = complete } = {}) {
+function creditWindows({ available, held, balance, total, consumed }, readAt, liveBalance) {
+  const windows = liveBalance === undefined ? [{
+    name: 'Yila 可用积分', unit: '积分', balance: available,
+    ...(readAt ? { aside: true } : {}),
+  }] : [{ name: 'Yila 积分余额', unit: '积分', balance: liveBalance }]
+  if (Number.isSafeInteger(total) && total > 0 && Number.isSafeInteger(consumed) &&
+      consumed >= 0 && consumed <= total) {
+    windows.push({
+      name: 'Yila 有效积分额度', amount: consumed, limit: total,
+      used: consumed / total * 100, unit: '积分', aside: true,
+    })
+  }
+  if (liveBalance === undefined && Number.isSafeInteger(held) && held > 0 && balance === available + held) {
+    windows.push({
+      name: 'Yila 预留积分',
+      display: `${new Intl.NumberFormat('zh-CN').format(held)} 积分`,
+      aside: true,
+    })
+  }
+  if (readAt) {
+    const time = new Intl.DateTimeFormat('zh-CN', {
+      month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+    }).format(new Date(readAt))
+    windows.push({
+      name: 'Yila 额度缓存',
+      display: liveBalance === undefined ? `上次读取 ${time}` : `总额和使用比例更新于 ${time}`,
+      aside: true,
+    })
+  }
+  return windows
+}
+
+function createPlugin({
+  accountProbe = readAccount, creditProbe = readCredits, generate = complete, directory,
+  mcpCreditProbe = (signal) => readMcpCredits(directory, { signal }),
+} = {}) {
   let busy = false
+  const cache = quotaCache(directory)
   return {
     config: async (config) => {
       config.provider ??= {}
@@ -107,34 +145,27 @@ function createPlugin({ accountProbe = readAccount, creditProbe = readCredits, g
       async usage(getAuth, _provider, { signal } = {}) {
         const { metadata } = await getAuth() ?? {}
         if (!metadata?.fingerprint) return { error: '请先在 Magpie 连接已登录的 Safari。' }
-        try {
-          const { available, held, balance, total, consumed } = await creditProbe(metadata.fingerprint, signal)
-          const windows = [{ name: 'Yila 可用积分', unit: '积分', balance: available }]
-          if (total !== undefined) {
-            windows.push({
-              name: 'Yila 有效积分额度',
-              amount: consumed,
-              limit: total,
-              used: consumed / total * 100,
-              unit: '积分',
-              aside: true,
-            })
-          }
-          if (Number.isSafeInteger(held) && held > 0 && balance === available + held) {
-            windows.push({
-              name: 'Yila 预留积分',
-              display: `${new Intl.NumberFormat('zh-CN').format(held)} 积分`,
-              aside: true,
-            })
-          }
-          return { signIn: 'kept', windows }
-        } catch (error) {
-          signal?.throwIfAborted()
-          return {
-            error: error instanceof YilaError ? error.message : '无法读取 Yila 积分。',
-            signIn: error instanceof YilaError && error.status === 401 ? 'expired' : 'kept',
-          }
+        const [browser, mcp] = await Promise.allSettled([
+          creditProbe(metadata.fingerprint, signal), mcpCreditProbe(signal),
+        ])
+        signal?.throwIfAborted()
+        if (browser.status === 'fulfilled') {
+          const credits = browser.value
+          await cache.save(metadata.fingerprint, credits)
+          return { signIn: 'kept', windows: creditWindows(credits) }
         }
+        const previous = await cache.read(metadata.fingerprint)
+        if (mcp.status === 'fulfilled') {
+          const { balance, emailHash } = mcp.value
+          const matched = previous?.credits.emailHash === emailHash
+          const windows = matched && previous.credits.total > 0
+            ? creditWindows(previous.credits, previous.readAt, balance)
+            : [{ name: 'Yila MCP 积分余额', balance, unit: '积分', ...(!matched ? { aside: true } : {}) }]
+          return { signIn: 'kept', windows }
+        }
+        if (previous) return { signIn: 'kept', windows: creditWindows(previous.credits, previous.readAt) }
+        const error = mcp.reason instanceof YilaError ? mcp.reason : browser.reason
+        return { error: error instanceof YilaError ? error.message : '无法读取 Yila 积分。', signIn: 'kept' }
       },
       async loader(getAuth) {
         return {
@@ -178,8 +209,8 @@ function createPlugin({ accountProbe = readAccount, creditProbe = readCredits, g
   }
 }
 
-export default async function YilaPlugin() {
-  return createPlugin()
+export default async function YilaPlugin({ directory } = {}) {
+  return createPlugin({ directory })
 }
 
 export const _internal = { createPlugin }

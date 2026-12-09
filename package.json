@@ -1,13 +1,15 @@
 {
   "name": "magpie-provider-yila",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Use the Yila research workbench from Magpie with Safari sign-in",
   "type": "module",
   "main": "./index.mjs",
   "files": [
     "index.mjs",
     "safari.mjs",
-    "icon.png"
+    "icon.png",
+    "quota-cache.mjs",
+    "mcp.mjs"
   ],
   "engines": {
     "node": ">=20"
