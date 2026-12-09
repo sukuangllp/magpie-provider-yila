@@ -108,13 +108,26 @@ function createPlugin({ accountProbe = readAccount, creditProbe = readCredits, g
         const { metadata } = await getAuth() ?? {}
         if (!metadata?.fingerprint) return { error: '请先在 Magpie 连接已登录的 Safari。' }
         try {
-          const { available, held, balance } = await creditProbe(metadata.fingerprint, signal)
-          const window = { name: 'Yila 积分', unit: '积分', balance: available }
-          if (Number.isSafeInteger(held) && held > 0 && balance === available + held) {
-            const format = new Intl.NumberFormat('zh-CN')
-            window.display = `可用 ${format.format(available)} · 预留 ${format.format(held)} · 总计 ${format.format(balance)} 积分`
+          const { available, held, balance, total, consumed } = await creditProbe(metadata.fingerprint, signal)
+          const windows = [{ name: 'Yila 可用积分', unit: '积分', balance: available }]
+          if (total !== undefined) {
+            windows.push({
+              name: 'Yila 有效积分额度',
+              amount: consumed,
+              limit: total,
+              used: consumed / total * 100,
+              unit: '积分',
+              aside: true,
+            })
           }
-          return { signIn: 'kept', windows: [window] }
+          if (Number.isSafeInteger(held) && held > 0 && balance === available + held) {
+            windows.push({
+              name: 'Yila 预留积分',
+              display: `${new Intl.NumberFormat('zh-CN').format(held)} 积分`,
+              aside: true,
+            })
+          }
+          return { signIn: 'kept', windows }
         } catch (error) {
           signal?.throwIfAborted()
           return {

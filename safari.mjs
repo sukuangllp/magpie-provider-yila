@@ -90,19 +90,45 @@ async function readBrowserData(marker, includeCredits, signal) {
   const started = await evaluate(marker, ({ id, includeCredits }) => {
     const probes = window.__magpieYilaAccountProbes ??= Object.create(null)
     probes[id] = { pending: true }
+    const signal = AbortSignal.timeout(8_000)
     const read = async (path) => {
       try {
-        const response = await fetch(path, {
-          credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(8_000),
-        })
+        const response = await fetch(path, { credentials: 'same-origin', cache: 'no-store', signal })
         return { status: response.status, body: response.ok ? await response.json() : null }
       } catch {
         return { status: 502 }
       }
     }
+    const readCredits = async () => {
+      const readGrantPage = (page) => read('/api/user/credits?page=' + page + '&pageSize=20&transactionType=grant')
+      const [credits, firstPage] = await Promise.all([read('/api/credits'), readGrantPage(1)])
+      const data = credits.body?.data
+      if (credits.status !== 200 || credits.body?.code !== 0 || !data) return credits
+
+      // Return only the fields used for the quota card, never the raw ledger.
+      const { available, held, balance } = data
+      const grants = (Array.isArray(data.history) ? data.history : [])
+        .filter((row) => row?.transactionType === 'grant')
+        .map(({ transactionScene: kind, credits, remainingCredits, expiresAt, status, deletedAt, createdAt }) =>
+          ({ kind, credits, remainingCredits, expiresAt, status, deletedAt, createdAt }))
+      const first = firstPage.body?.data
+      const grantCount = first?.total
+      let ledger = null
+      if (firstPage.body?.code === 0 && Number.isSafeInteger(grantCount) &&
+          grantCount > 0 && grantCount === grants.length && Array.isArray(first.items)) {
+        const pageCount = Math.ceil(grantCount / 20)
+        const more = await Promise.all(Array.from({ length: pageCount - 1 }, (_, i) => readGrantPage(i + 2)))
+        if (more.every((page) => page.body?.code === 0 && page.body.data?.total === grantCount &&
+            Array.isArray(page.body.data.items))) {
+          ledger = first.items.concat(...more.map((page) => page.body.data.items))
+            .map(({ kind, credits, createdAt }) => ({ kind, credits, createdAt }))
+        }
+      }
+      return { status: 200, body: { code: 0, data: { available, held, balance, grants, ledger } } }
+    }
     Promise.all([
       read('/api/research/model-tier'),
-      includeCredits ? read('/api/credits?view=standing') : null,
+      includeCredits ? readCredits().catch(() => ({ status: 502 })) : null,
     ]).then(([account, credits]) => { probes[id] = { account, credits } })
     return true
   }, { id: probe, includeCredits }, signal)
@@ -138,6 +164,36 @@ export async function readAccount(marker = '', signal) {
   return { fingerprint: fingerprint(account.accountId), tiers }
 }
 
+export function summarizeCredits(data, now = Date.now()) {
+  const { available, held, balance, grants, ledger } = data ?? {}
+  if (!Number.isSafeInteger(available) || available < 0) {
+    throw new YilaError(502, 'Yila 没有返回有效的可用积分。')
+  }
+  const wallet = { available, held, balance }
+  if (!Array.isArray(grants) || !Array.isArray(ledger) || grants.length !== ledger.length) return wallet
+  const key = (entry) => JSON.stringify([entry.kind, entry.credits, Date.parse(entry.createdAt)])
+  const unverified = ledger.map(key).sort()
+  if (!grants.map(key).sort().every((value, index) => value === unverified[index])) return wallet
+
+  let total = 0
+  let remaining = 0
+  for (const grant of grants) {
+    if (grant.deletedAt || grant.status !== 'active') continue
+    if (grant.expiresAt != null) {
+      const expiry = Date.parse(grant.expiresAt)
+      if (!Number.isFinite(expiry)) return wallet
+      if (expiry <= now) continue
+    }
+    const { credits, remainingCredits } = grant
+    if (!Number.isSafeInteger(credits) || !Number.isSafeInteger(remainingCredits) ||
+        credits <= 0 || remainingCredits < 0 || remainingCredits > credits) return wallet
+    total += credits
+    remaining += remainingCredits
+  }
+  if (!Number.isSafeInteger(total) || total <= 0 || remaining !== balance) return wallet
+  return { ...wallet, total, consumed: total - remaining }
+}
+
 export async function readCredits(expectedFingerprint, signal) {
   const { account, credits } = await readBrowserData('', true, signal)
   if (fingerprint(account.accountId) !== expectedFingerprint) {
@@ -147,11 +203,7 @@ export async function readCredits(expectedFingerprint, signal) {
   if (credits?.status !== 200 || credits.body?.code !== 0) {
     throw new YilaError(502, 'Yila 暂时无法读取积分余额。')
   }
-  const { available, held, balance } = credits.body.data ?? {}
-  if (!Number.isSafeInteger(available) || available < 0) {
-    throw new YilaError(502, 'Yila 没有返回有效的可用积分。')
-  }
-  return { available, held, balance }
+  return summarizeCredits(credits.body.data)
 }
 
 async function waitForPage(marker, callback, argument, ms, signal) {
